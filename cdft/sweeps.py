@@ -1,3 +1,9 @@
+"""Isotherm sweeps with the DFT.
+
+sweep_P : grand canonical, sweeps given pressures (bulk densities).
+sweep_N : canonical, sweeps the number of molecules N.
+Both write a CSV point by point and can save the dft.rho profiles.
+"""
 import os
 
 import numpy as np
@@ -6,14 +12,31 @@ from scipy.optimize import brentq
 import torch
 
 
-# colunas do CSV escrito por sweep_N, na ordem em que aparecem no arquivo
-CSV_COLUMNS = ['N_target', 'N_real', 'mu', 'P_Pa', 'Omega',
-               'F_intr', 'F_ext', 'F', 'error', 'iterations',
-               'attempt', 'solver']
+# columns of the CSV written by sweep_N, in the order they appear in the file
+# P and fugacity in Pa, rho_bulk in 1/A^3, mu = mu/kT (ideal term included)
+CSV_COLUMNS_N = ['N_target', 'N_real', 'mu', 'rho_bulk', 'P', 'fugacity',
+                 'Omega', 'F_intr', 'F_ext', 'F', 'error', 'iterations',
+                 'attempt', 'solver']
 
-# Fallbacks tried, in order, when a point does not converge with the solver
-# passed to sweep_N. Each attempt restarts from the same initial profile (the
-# last converged one), never from what a failed attempt left behind.
+# columns of the CSV written by sweep_P
+CSV_COLUMNS_P = ['P', 'fugacity', 'rho_bulk', 'mu', 'N', 'Omega',
+                 'F_intr', 'F_ext', 'F', 'error', 'iterations', 'attempt',
+                 'solver']
+
+kB = 1.380649e-23  # J/K
+
+
+def fugacity_from_mu(T, mu):
+    """Fugacity in Pa from mu/kT = ln(rho_b) + mu_ex/kT (rho_b in 1/A^3).
+
+    f = phi P = kB T rho_b exp(mu_ex/kT) = kB T exp(mu/kT), with the 1e30
+    converting 1/A^3 to 1/m^3 (same convention as eos.pressure).
+    """
+    return kB*float(T)*1e30*np.exp(float(mu))
+
+# Fallbacks tried, in order, when a point does not converge. Each attempt
+# restarts from the same initial profile (the last converged one), never from
+# what a failed attempt left behind. Entries without 'tol' get the sweep's tol.
 DEFAULT_ATTEMPTS = [
     dict(solver='fire', alpha0=0.2, dt=0.02, max_it=20000),
     dict(solver='fire', alpha0=0.2, dt=0.01, max_it=40000),
@@ -58,48 +81,187 @@ def check_canonical(dft, bulk_density, fmt='ASWB', solver='anderson', **kw):
 
     print("grand canonical : mu = %.10f   N = %.10f" % (mu_gc, N))
     print("canonical (fixed N): mu = %.10f   N = %.10f" % (mu_c, N_back))
-    print("mu error = %.3e   erro em N = %.3e"
+    print("mu error = %.3e   N error = %.3e"
           % (abs(mu_c-mu_gc), abs(N_back-N)))
     return abs(mu_c-mu_gc), abs(N_back-N)
 
 
-def solve_point_N(dft, N, guess, attempts, fmt='ASWB', logoutput=False):
-    """Canonical solve at fixed N, trying each entry of `attempts` in order.
+def _prepare_attempts(attempts, tol):
+    attempts = [dict(a) for a in attempts]
+    if not attempts:
+        raise ValueError("attempts must contain at least one solver setting")
+    for a in attempts:
+        a.setdefault('tol', tol)
+    return attempts
 
-    Every attempt starts from a copy of `guess`. Returns (ok, err, k) where k
-    is the index of the attempt that converged (or of the last one tried).
-    An attempt counts as converged only if its final error is finite and
-    <= its own tol.
+
+def solve_point(dft, guess, attempts, fmt='ASWB', logoutput=False,
+                bulk_density=None, N_target=None):
+    """Solve one point, trying each entry of `attempts` in order.
+
+    Grand canonical if `bulk_density` is given, canonical if `N_target` is.
+    Every attempt starts from a copy of `guess` (None: from whatever is in
+    dft.rho). Returns (ok, err, k) where k is the index of the attempt that
+    converged (or of the last one tried). An attempt counts as converged only
+    if its final error is finite and <= its own tol.
     """
+    if N_target is not None:
+        label = "N=%.6f" % float(N_target)
+    else:
+        label = "rho_b=%.6e" % float(bulk_density)
     err = float('nan')
     for k, kw in enumerate(attempts):
-        dft.rho = guess.clone()
+        if guess is not None:
+            dft.rho = guess.clone()
         try:
-            dft.equilibrium_density_profile(fmt=fmt, logoutput=logoutput,
-                                            N_target=N, **kw)
+            dft.equilibrium_density_profile(bulk_density, fmt=fmt,
+                                            logoutput=logoutput,
+                                            N_target=N_target, **kw)
         except Exception as exc:
-            print("  N=%.6f attempt %d (%s) raised: %s"
-                  % (N, k, kw.get('solver'), exc))
+            print("  %s attempt %d (%s) raised: %s"
+                  % (label, k, kw.get('solver'), exc))
             continue
         err = float(dft.error)
         if np.isfinite(err) and err <= kw['tol']:
             return True, err, k
         if k+1 < len(attempts):
-            print("  N=%.6f attempt %d (%s) did not converge (err=%.2e), "
-                  "trying %s" % (N, k, kw.get('solver'), err,
+            print("  %s attempt %d (%s) did not converge (err=%.2e), "
+                  "trying %s" % (label, k, kw.get('solver'), err,
                                  attempts[k+1].get('solver')))
     return False, err, len(attempts)-1
+
+
+def save_rho(rho, value, rho_prefix):
+    """Save rho to '<rho_prefix><value>.pt' and return the file name.
+
+    rho_prefix may include a folder ('perfis/rho_N='); it is created if
+    needed.
+    """
+    fname = '%s%.6e.pt' % (rho_prefix, float(value))
+    folder = os.path.dirname(fname)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    torch.save(rho.detach().cpu(), fname)
+    return fname
+
+
+def _check_save_every(save_every):
+    if save_every is not None and int(save_every) < 1:
+        raise ValueError("save_every must be an integer >= 1 or None")
+
+
+def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
+            tol=1e-8, attempts=None, csv_path='isotherm.csv', overwrite=True,
+            stop_on_fail=True, save_every=None, save_on_fail=True,
+            rho_prefix='rho_pressure=', logoutput=False):
+    """Grand canonical sweep over pressures, in the order given by `order`.
+
+    P, bulk_density : arrays of the same length; point i is solved at
+                   bulk_density[i] and labelled by P[i].
+    order        : indices of P / bulk_density to visit, in order (e.g.
+                   range(n) for adsorption, reversed(range(n)) for
+                   desorption). None means range(len(P)).
+    rho_start    : initial profile; None starts from the current dft.rho.
+    attempts     : solver settings tried in order at each point. None means
+                   DEFAULT_ATTEMPTS; an entry without 'tol' gets `tol`.
+    csv_path     : CSV with one row per CONVERGED point, written as soon as
+                   the point converges (None disables). overwrite=False
+                   appends to an existing CSV (to resume an isotherm).
+    stop_on_fail : True stops the isotherm at the first point no attempt can
+                   converge; False skips the point and goes on.
+    save_every   : save dft.rho every 'save_every' CONVERGED points
+                   (1 = all, 5 = the 5th, the 10th, ...). None (default)
+                   saves no profile during the sweep.
+    save_on_fail : if the last point of 'order' did not converge, save the
+                   last converged profile, to restart from there.
+                   Independent of save_every; False disables.
+    rho_prefix   : profiles go to '<rho_prefix><P>.pt'. May include a
+                   folder: 'perfis/rho_pressure='.
+
+    Returns (N, Om, ok, last_good), the arrays with len(P) entries (NaN /
+    False where not converged) and the last converged profile.
+    """
+    P = np.asarray(P)
+    npres = len(P)
+    if len(bulk_density) != npres:
+        raise ValueError("P and bulk_density must have the same length")
+    order = list(range(npres)) if order is None else list(order)
+    attempts = _prepare_attempts(
+        DEFAULT_ATTEMPTS if attempts is None else attempts, tol)
+    _check_save_every(save_every)
+
+    N = np.full(npres, np.nan)
+    Om = np.full(npres, np.nan)
+    ok = np.zeros(npres, dtype=bool)
+
+    if csv_path is not None and (overwrite or not os.path.exists(csv_path)):
+        pd.DataFrame(columns=CSV_COLUMNS_P).to_csv(csv_path, index=False)
+
+    if rho_start is not None:
+        dft.rho = rho_start.clone()
+    guess = dft.rho.detach().clone()
+    last_good = guess
+    i_good = None
+    n_conv = 0
+    for i in order:
+        good, err, k = solve_point(dft, guess, attempts, fmt=fmt,
+                                   logoutput=logoutput,
+                                   bulk_density=bulk_density[i])
+        ok[i] = good
+        if not good:
+            print("P = %.6e did not converge with any attempt (err = %.2e)"
+                  % (float(P[i]), err))
+            if stop_on_fail:
+                break
+            continue
+
+        N[i] = float(dft.total_molecules)
+        Om[i] = float(dft.Omega)
+        guess = dft.rho.detach().clone()
+        last_good = guess
+        i_good = i
+        n_conv += 1
+        print(dft.it, err, P[i], N[i])
+
+        if save_every is not None and n_conv % int(save_every) == 0:
+            save_rho(last_good, P[i], rho_prefix)
+
+        if csv_path is not None:
+            mu_i = float(dft.mu)
+            row = dict(P=float(P[i]), fugacity=fugacity_from_mu(dft.T, mu_i),
+                       rho_bulk=float(bulk_density[i]), mu=mu_i,
+                       N=N[i], Omega=Om[i],
+                       F_intr=float(dft.F_intr), F_ext=float(dft.F_ext),
+                       F=float(dft.F), error=err,
+                       iterations=int(getattr(dft, 'it', -1)), attempt=k,
+                       solver=attempts[k]['solver'])
+            pd.DataFrame([row], columns=CSV_COLUMNS_P).to_csv(
+                csv_path, mode='a', header=False, index=False,
+                float_format='%.12e')
+
+    if save_on_fail and order and not ok[order[-1]]:
+        if i_good is None:
+            print("no point converged: no profile saved")
+        else:
+            fname = save_rho(last_good, P[i_good], rho_prefix)
+            print("incomplete isotherm: profile of P = %.6e saved to %s"
+                  % (float(P[i_good]), fname))
+
+    # a failed attempt leaves garbage in dft.rho; restore the last good one
+    dft.rho = last_good.clone()
+    return N, Om, ok, last_good
 
 
 def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
             tol=1e-8, rho_bulk_guess=1e-8, logoutput=False,
             csv_path='sweep_N.csv', overwrite=True, attempts=None,
+            save_every=None, save_on_fail=True, rho_prefix='rho_N=',
             **solver_kw):
     """Canonical sweep over N.
 
     Each converged point is written to csv_path as soon as it converges (one
     row per point), so an interrupted run keeps everything already computed.
-    Columns: see CSV_COLUMNS.
+    Columns: see CSV_COLUMNS_N.
 
     csv_path : output file; None disables writing.
     overwrite: True recreates the file (header only) at the start;
@@ -113,18 +275,24 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
                solver='anderson', tol=1e-8)].
                The CSV records which attempt converged ('attempt', 'solver').
 
+    save_every  : save dft.rho every 'save_every' CONVERGED points
+                  (1 = all, 5 = the 5th, the 10th, ...). None (default)
+                  saves no profile during the sweep.
+    save_on_fail: if the last point of N_values did not converge, save the
+                  last converged profile, to restart from there.
+                  Independent of save_every; False disables.
+    rho_prefix  : profiles go to '<rho_prefix><N_target>.pt'. May include
+                  a folder: 'perfis/rho_N='. Load with torch.load(fname)
+                  and pass as rho_start.
+
     Points where every attempt fails are only printed, never written.
     The return value is unchanged: (mu, P, Om, N_real, ok).
     """
     primary = dict(solver=solver, tol=tol, **solver_kw)
     if attempts is None:
-        attempts = [primary]+[dict(a) for a in DEFAULT_ATTEMPTS]
-    else:
-        attempts = [dict(a) for a in attempts]
-    if not attempts:
-        raise ValueError("attempts must contain at least one solver setting")
-    for a in attempts:
-        a.setdefault('tol', tol)
+        attempts = [primary]+DEFAULT_ATTEMPTS
+    attempts = _prepare_attempts(attempts, tol)
+    _check_save_every(save_every)
 
     n = len(N_values)
     mu = np.full(n, np.nan)
@@ -134,16 +302,18 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
     ok = np.zeros(n, dtype=bool)
 
     if csv_path is not None and (overwrite or not os.path.exists(csv_path)):
-        pd.DataFrame(columns=CSV_COLUMNS).to_csv(csv_path, index=False)
+        pd.DataFrame(columns=CSV_COLUMNS_N).to_csv(csv_path, index=False)
 
     if rho_start is not None:
         dft.rho = rho_start.clone()
     guess = dft.rho.detach().clone()
     rb = rho_bulk_guess
+    i_good = None
+    n_conv = 0
 
     for i, N in enumerate(N_values):
-        converged, err, k = solve_point_N(dft, N, guess, attempts, fmt=fmt,
-                                          logoutput=logoutput)
+        converged, err, k = solve_point(dft, guess, attempts, fmt=fmt,
+                                        logoutput=logoutput, N_target=N)
         if not converged:
             print("  N=%.6f did not converge with any of the %d attempts "
                   "(last err=%.2e)" % (N, len(attempts), err))
@@ -156,22 +326,37 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
         P[i] = float(dft.eos.pressure(torch.tensor([rb])))
         ok[i] = True
         guess = dft.rho.detach().clone()
+        i_good = i
+        n_conv += 1
+
+        if save_every is not None and n_conv % int(save_every) == 0:
+            save_rho(guess, N, rho_prefix)
 
         if csv_path is not None:
             row = {'N_target': float(N), 'N_real': N_real[i], 'mu': mu[i],
-                   'P_Pa': P[i], 'Omega': Om[i],
+                   'rho_bulk': rb, 'P': P[i],
+                   'fugacity': fugacity_from_mu(dft.T, mu[i]),
+                   'Omega': Om[i],
                    'F_intr': float(dft.F_intr), 'F_ext': float(dft.F_ext),
                    'F': float(dft.F), 'error': err,
                    'iterations': int(getattr(dft, 'it', -1)),
                    'attempt': k, 'solver': attempts[k]['solver']}
             # mode 'a' opens, writes and closes: the row is on disk on return
-            pd.DataFrame([row], columns=CSV_COLUMNS).to_csv(
+            pd.DataFrame([row], columns=CSV_COLUMNS_N).to_csv(
                 csv_path, mode='a', header=False, index=False,
                 float_format='%.12e')
 
         if logoutput:
-            print("N=%.6f  mu=%.6f  P=%.6e Pa  |N-N_alvo|=%.2e  [%s]"
+            print("N=%.6f  mu=%.6f  P=%.6e Pa  |N-N_target|=%.2e  [%s]"
                   % (N, mu[i], P[i], abs(N_real[i]-N), attempts[k]['solver']))
+
+    if save_on_fail and n and not ok[-1]:
+        if i_good is None:
+            print("no point converged: no profile saved")
+        else:
+            fname = save_rho(guess, N_values[i_good], rho_prefix)
+            print("incomplete sweep: profile of N = %.6f saved to %s"
+                  % (float(N_values[i_good]), fname))
 
     return mu, P, Om, N_real, ok
 
@@ -219,7 +404,7 @@ def maxwell_construction(N, mu):
     turns = np.where(np.sign(d[:-1]) != np.sign(d[1:]))[0]+1
     if len(turns) < 2:
         return {'hysteresis': False}
-    i1, i2 = turns[0], turns[-1]          # espinodais
+    i1, i2 = turns[0], turns[-1]          # spinodals
     mu_sp_ads, mu_sp_des = mu[i1], mu[i2]
 
     def area(m):
