@@ -49,6 +49,27 @@ class lj_eos():
         self._c = (a/torch.arange(1.0, 9.0)).contiguous()
         self._b = bcoef(self.Tstar).contiguous()
 
+        # Coefficients of the closed form of d(rho*f)/drho = f + rho*df/drho
+        # (excess chemical potential), used by the analytic functional
+        # derivative of the DFT:
+        #   T* mu_ex = sum_{i=1..8} e_i rho*^i + A0*(1-F) - F*sum_{k=1..6} r_k rho*^(2k)
+        # with F = exp(-gamma rho*^2). The G_i recursion of helmholtz_energy is
+        # unrolled here once, G_i = alpha_i (1-F) - F sum_k beta_ik rho*^(2k).
+        gamma = 3.0
+        b = self._b
+        self._e = (a*(1.0+1.0/torch.arange(1.0, 9.0))).tolist()
+        alpha = torch.zeros(6)
+        beta = torch.zeros(6, 7)
+        alpha[0] = 0.5/gamma
+        for i in range(1, 6):
+            alpha[i] = (i/gamma)*alpha[i-1]
+            beta[i] = (i/gamma)*beta[i-1]
+            beta[i, i] = 0.5/gamma
+        r = (b[:, None]*beta).sum(dim=0)
+        r[1:7] -= b
+        r[0] = (b*alpha).sum()
+        self._r = r.tolist()
+
         self._cache = {}
         if device is not None:
             self._coeffs(torch.device(device))
@@ -58,6 +79,33 @@ class lj_eos():
         if key not in self._cache:
             self._cache[key] = (self._c.to(device), self._b.to(device))
         return self._cache[key]
+
+    def chemical_potential_analytic(self, rho):
+        """mu_ex/kT = f + rho*df/drho in closed form, without autograd.
+
+        Same quantity as chemical_potential(), for any tensor shape; about 30
+        elementwise operations and no graph, meant for the DFT hot loop.
+        """
+        e, r = self._e, self._r
+
+        rhostar = rho*self.sigma**3
+        rhostar_sq = rhostar*rhostar
+
+        p = rhostar*e[7]
+        for i in range(6, -1, -1):
+            p = p.add_(e[i]).mul_(rhostar)
+
+        h = rhostar_sq*r[6]
+        for k in range(5, 0, -1):
+            h = h.add_(r[k]).mul_(rhostar_sq)
+
+        # A0*(1-F) through expm1: no cancellation at low density
+        Fm1 = torch.expm1(-3.0*rhostar_sq)
+        p.sub_(h)              # -F*h = -h - h*(F-1)
+        p.sub_(h.mul_(Fm1))
+        p.sub_(Fm1.mul_(r[0]))
+
+        return p.div_(self.Tstar)
 
     def helmholtz_energy(self, rho):
 

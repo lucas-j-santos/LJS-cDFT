@@ -83,10 +83,14 @@ class picard_line_search():
             res1 = dft.loss()
             # Estimate optimal step size using quadratic approximation
             denominator = res2-2*res1+res0
-            if abs(denominator) > 1e-10:
+            # Relative test: an absolute 1e-10 fails for every step once the
+            # residual is small, and the search then ends with alpha0/256
+            # after 16 evaluations. Without resolved curvature, keep the
+            # step that already decreased the residual.
+            if abs(denominator) > 1e-10*res0:
                 alpha_opt = alpha*0.25*(res2-4*res1+3*res0)/denominator
             else:
-                continue
+                break
             # Ensure step size is positive and reasonable
             if alpha_opt <= 0:
                 alpha_opt = 0.5*alpha if res1 < res2 else alpha
@@ -108,7 +112,8 @@ class anderson():
 
         N = dft.npoints
         resm = torch.zeros((mmax, N), device=dft.device, dtype=dft.rho.dtype)
-        rhom = torch.zeros((mmax, N), device=dft.device, dtype=dft.rho.dtype)
+        # history of lnrho+damping*res: the update only needs this combination
+        gm = torch.zeros((mmax, N), device=dft.device, dtype=dft.rho.dtype)
         gram = torch.zeros((mmax, mmax), device=dft.device, dtype=dft.rho.dtype)
 
         m = 0
@@ -128,7 +133,7 @@ class anderson():
             slot = dft.it % mmax
             r = dft.res.reshape(-1)
             resm[slot] = r
-            rhom[slot] = lnrho.reshape(-1)
+            torch.add(lnrho.reshape(-1), r, alpha=damping, out=gm[slot])
             m = min(m+1, mmax)
 
             new_row = resm[:m].mv(r)
@@ -149,8 +154,8 @@ class anderson():
                 anderson_alpha = np.zeros(m)
                 anderson_alpha[slot] = 1.0
 
-            a = torch.as_tensor(anderson_alpha, device=dft.device, dtype=rhom.dtype)
-            lnrho = (a.matmul(rhom[:m])+damping*a.matmul(resm[:m])).view(dft.shape)
+            a = torch.as_tensor(anderson_alpha, device=dft.device, dtype=gm.dtype)
+            lnrho = a.matmul(gm[:m]).view(dft.shape)
             dft.rho = torch.exp(lnrho)
             dft.it += 1
         if not stopped:
