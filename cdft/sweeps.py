@@ -374,8 +374,12 @@ def read_sweep(csv_path):
     return df.sort_values('N_real').reset_index(drop=True)
 
 
-def maxwell_construction(N, mu):
+def maxwell_construction(N, mu, T=None):
     """Equilibrium transition by the equal-area construction in the mu(N) loop.
+
+    mu is mu/kT (ideal term included), as in sweep_N's CSV. If the temperature
+    T (K) is given, the fugacities (Pa) at coexistence and at the two spinodals
+    are also returned, as f_eq, f_sp_ads and f_sp_des (see fugacity_from_mu).
 
     Condition:   integral_{N1}^{N2} [ mu(N) - mu_eq ] dN = 0
 
@@ -430,10 +434,15 @@ def maxwell_construction(N, mu):
     mu_eq = brentq(lambda m: area(m)[0], lo+eps, hi-eps, xtol=1e-14)
     _, N1, N2 = area(mu_eq)
 
-    return {'hysteresis': True, 'mu_eq': mu_eq,
-            'N_coex_vap': N1, 'N_coex_liq': N2,
-            'mu_spinodal_ads': mu_sp_ads, 'N_spinodal_ads': N[i1],
-            'mu_spinodal_des': mu_sp_des, 'N_spinodal_des': N[i2]}
+    res = {'hysteresis': True, 'mu_eq': mu_eq,
+           'N_coex_vap': N1, 'N_coex_liq': N2,
+           'mu_spinodal_ads': mu_sp_ads, 'N_spinodal_ads': N[i1],
+           'mu_spinodal_des': mu_sp_des, 'N_spinodal_des': N[i2]}
+    if T is not None:
+        res.update(f_eq=fugacity_from_mu(T, mu_eq),
+                   f_sp_ads=fugacity_from_mu(T, mu_sp_ads),
+                   f_sp_des=fugacity_from_mu(T, mu_sp_des))
+    return res
 
 
 def check_maxwell(N, mu, Om, mu_eq, F=None):
