@@ -222,8 +222,8 @@ def _check_save_every(save_every):
 
 
 def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
-            tol=1e-8, attempts=None, csv_path='isotherm.csv', overwrite=True,
-            stop_on_fail=True, save_every=None, save_on_fail=True,
+            tol=1e-8, attempts=None, save_csv=False, csv_path='isotherm.csv',
+            overwrite=True, stop_on_fail=True, save_every=None, save_on_fail=True,
             rho_prefix='rho_pressure=', logoutput=False):
     """Grand canonical sweep over pressures, in the order given by `order`.
 
@@ -235,9 +235,11 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
     rho_start    : initial profile; None starts from the current dft.rho.
     attempts     : solver settings tried in order at each point. None means
                    DEFAULT_ATTEMPTS; an entry without 'tol' gets `tol`.
+    save_csv     : False (default) writes no CSV; True writes csv_path.
     csv_path     : CSV with one row per CONVERGED point, written as soon as
-                   the point converges (None disables). overwrite=False
-                   appends to an existing CSV (to resume an isotherm).
+                   the point converges (used only if save_csv=True).
+                   overwrite=False appends to an existing CSV (to resume an
+                   isotherm).
     stop_on_fail : True stops the isotherm at the first point no attempt can
                    converge; False skips the point and goes on.
     save_every   : save dft.rho every 'save_every' CONVERGED points
@@ -261,6 +263,8 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
     attempts = _prepare_attempts(
         DEFAULT_ATTEMPTS if attempts is None else attempts, tol)
     _check_save_every(save_every)
+    if not save_csv:
+        csv_path = None
 
     iso = Isotherm.empty('P', npres)
     iso.P[:] = P
@@ -305,7 +309,6 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
         last_good = guess
         i_good = i
         n_conv += 1
-        print(dft.it, err, P[i], N[i])
 
         if save_every is not None and n_conv % int(save_every) == 0:
             save_rho(last_good, P[i], rho_prefix)
@@ -339,16 +342,18 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
 
 def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
             tol=1e-8, rho_bulk_guess=1e-8, logoutput=False,
-            csv_path='sweep_N.csv', overwrite=True, attempts=None,
+            save_csv=False, csv_path='sweep_N.csv', overwrite=True,
+            attempts=None,
             save_every=None, save_on_fail=True, rho_prefix='rho_N=',
             **solver_kw):
     """Canonical sweep over N.
 
-    Each converged point is written to csv_path as soon as it converges (one
-    row per point), so an interrupted run keeps everything already computed.
-    Columns: see CSV_COLUMNS_N.
+    With save_csv=True, each converged point is written to csv_path as soon
+    as it converges (one row per point), so an interrupted run keeps
+    everything already computed. Columns: see CSV_COLUMNS_N.
 
-    csv_path : output file; None disables writing.
+    save_csv : False (default) writes no CSV; True writes csv_path.
+    csv_path : output file (used only if save_csv=True).
     overwrite: True recreates the file (header only) at the start;
                False appends to an existing file (to resume a run).
 
@@ -380,6 +385,8 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
         attempts = [primary]+DEFAULT_ATTEMPTS
     attempts = _prepare_attempts(attempts, tol)
     _check_save_every(save_every)
+    if not save_csv:
+        csv_path = None
 
     n = len(N_values)
     iso = Isotherm.empty('N', n)
