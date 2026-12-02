@@ -5,6 +5,8 @@ sweep_N : canonical, sweeps the number of molecules N.
 Both write a CSV point by point and can save the dft.rho profiles.
 """
 import os
+import time
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -13,17 +15,86 @@ import torch
 
 
 # columns of the CSV written by sweep_N, in the order they appear in the file
-# P and fugacity in Pa, rho_bulk in 1/A^3, mu = mu/kT (ideal term included)
+# P and fugacity in Pa, rho_bulk in 1/A^3, mu = mu/kT (ideal term included),
+# time = wall time (s) spent on the point, all attempts included
 CSV_COLUMNS_N = ['N_target', 'N_real', 'mu', 'rho_bulk', 'P', 'fugacity',
                  'Omega', 'F_intr', 'F_ext', 'F', 'error', 'iterations',
-                 'attempt', 'solver']
+                 'attempt', 'solver', 'time']
 
 # columns of the CSV written by sweep_P
 CSV_COLUMNS_P = ['P', 'fugacity', 'rho_bulk', 'mu', 'N', 'Omega',
                  'F_intr', 'F_ext', 'F', 'error', 'iterations', 'attempt',
-                 'solver']
+                 'solver', 'time']
 
 kB = 1.380649e-23  # J/K
+
+
+@dataclass
+class Isotherm:
+    """Result of sweep_P or sweep_N. Arrays have one entry per input point
+    (same order as P / N_values), NaN / False where the point did not
+    converge.
+
+    kind      : 'P' (grand canonical, sweep_P) or 'N' (canonical, sweep_N)
+    P         : pressure (Pa)
+    rho_bulk  : bulk density (1/A^3)
+    mu        : mu/kT (ideal term included)
+    fugacity  : fugacity (Pa)
+    N         : number of molecules actually obtained
+    N_target  : imposed N (sweep_N only; None for sweep_P)
+    Omega     : grand potential
+    F         : Helmholtz free energy (F = F_intr + F_ext)
+    F_intr    : intrinsic Helmholtz free energy
+    F_ext     : external potential contribution
+    error     : final solver error (also filled for failed points)
+    iterations: solver iterations of the attempt that converged
+    time      : wall time (s) spent on the point, all attempts included
+                (also filled for failed points)
+    ok        : True where the point converged
+    total_time: wall time (s) of the whole sweep
+    last_good : last converged density profile (torch tensor)
+    """
+    kind: str
+    P: np.ndarray
+    rho_bulk: np.ndarray
+    mu: np.ndarray
+    fugacity: np.ndarray
+    N: np.ndarray
+    Omega: np.ndarray
+    F: np.ndarray
+    F_intr: np.ndarray
+    F_ext: np.ndarray
+    error: np.ndarray
+    iterations: np.ndarray
+    time: np.ndarray
+    ok: np.ndarray
+    total_time: float = 0.0
+    last_good: object = None
+    N_target: np.ndarray = None
+
+    @classmethod
+    def empty(cls, kind, n):
+        nan = lambda: np.full(n, np.nan)
+        return cls(kind=kind, P=nan(), rho_bulk=nan(), mu=nan(),
+                   fugacity=nan(), N=nan(), Omega=nan(), F=nan(),
+                   F_intr=nan(), F_ext=nan(), error=nan(),
+                   iterations=nan(), time=nan(),
+                   ok=np.zeros(n, dtype=bool))
+
+    def __len__(self):
+        return len(self.ok)
+
+    def to_dataframe(self, only_converged=False):
+        """The arrays as a pandas DataFrame (one row per point)."""
+        cols = dict(P=self.P, rho_bulk=self.rho_bulk, mu=self.mu,
+                    fugacity=self.fugacity, N=self.N, Omega=self.Omega,
+                    F=self.F, F_intr=self.F_intr, F_ext=self.F_ext,
+                    error=self.error, iterations=self.iterations,
+                    time=self.time, ok=self.ok)
+        if self.N_target is not None:
+            cols = dict(N_target=self.N_target, **cols)
+        df = pd.DataFrame(cols)
+        return df[df.ok].reset_index(drop=True) if only_converged else df
 
 
 def fugacity_from_mu(T, mu):
@@ -178,8 +249,9 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
     rho_prefix   : profiles go to '<rho_prefix><P>.pt'. May include a
                    folder: 'perfis/rho_pressure='.
 
-    Returns (N, Om, ok, last_good), the arrays with len(P) entries (NaN /
-    False where not converged) and the last converged profile.
+    Returns an Isotherm (kind='P'): iso.P, iso.N, iso.Omega, iso.mu, ...,
+    arrays with len(P) entries (NaN / False where not converged), and
+    iso.last_good, the last converged profile.
     """
     P = np.asarray(P)
     npres = len(P)
@@ -190,9 +262,10 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
         DEFAULT_ATTEMPTS if attempts is None else attempts, tol)
     _check_save_every(save_every)
 
-    N = np.full(npres, np.nan)
-    Om = np.full(npres, np.nan)
-    ok = np.zeros(npres, dtype=bool)
+    iso = Isotherm.empty('P', npres)
+    iso.P[:] = P
+    iso.rho_bulk[:] = [float(b) for b in bulk_density]
+    N, Om, ok = iso.N, iso.Omega, iso.ok
 
     if csv_path is not None and (overwrite or not os.path.exists(csv_path)):
         pd.DataFrame(columns=CSV_COLUMNS_P).to_csv(csv_path, index=False)
@@ -203,10 +276,14 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
     last_good = guess
     i_good = None
     n_conv = 0
+    t_sweep = time.perf_counter()
     for i in order:
+        t0 = time.perf_counter()
         good, err, k = solve_point(dft, guess, attempts, fmt=fmt,
                                    logoutput=logoutput,
                                    bulk_density=bulk_density[i])
+        iso.time[i] = time.perf_counter()-t0
+        iso.error[i] = err
         ok[i] = good
         if not good:
             print("P = %.6e did not converge with any attempt (err = %.2e)"
@@ -217,6 +294,13 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
 
         N[i] = float(dft.total_molecules)
         Om[i] = float(dft.Omega)
+        mu_i = float(dft.mu)
+        iso.mu[i] = mu_i
+        iso.fugacity[i] = fugacity_from_mu(dft.T, mu_i)
+        iso.F[i] = float(dft.F)
+        iso.F_intr[i] = float(dft.F_intr)
+        iso.F_ext[i] = float(dft.F_ext)
+        iso.iterations[i] = int(getattr(dft, 'it', -1))
         guess = dft.rho.detach().clone()
         last_good = guess
         i_good = i
@@ -227,14 +311,13 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
             save_rho(last_good, P[i], rho_prefix)
 
         if csv_path is not None:
-            mu_i = float(dft.mu)
-            row = dict(P=float(P[i]), fugacity=fugacity_from_mu(dft.T, mu_i),
+            row = dict(P=float(P[i]), fugacity=iso.fugacity[i],
                        rho_bulk=float(bulk_density[i]), mu=mu_i,
                        N=N[i], Omega=Om[i],
-                       F_intr=float(dft.F_intr), F_ext=float(dft.F_ext),
-                       F=float(dft.F), error=err,
-                       iterations=int(getattr(dft, 'it', -1)), attempt=k,
-                       solver=attempts[k]['solver'])
+                       F_intr=iso.F_intr[i], F_ext=iso.F_ext[i],
+                       F=iso.F[i], error=err,
+                       iterations=int(iso.iterations[i]), attempt=k,
+                       solver=attempts[k]['solver'], time=iso.time[i])
             pd.DataFrame([row], columns=CSV_COLUMNS_P).to_csv(
                 csv_path, mode='a', header=False, index=False,
                 float_format='%.12e')
@@ -249,7 +332,9 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
 
     # a failed attempt leaves garbage in dft.rho; restore the last good one
     dft.rho = last_good.clone()
-    return N, Om, ok, last_good
+    iso.last_good = last_good
+    iso.total_time = time.perf_counter()-t_sweep
+    return iso
 
 
 def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
@@ -286,7 +371,9 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
                   and pass as rho_start.
 
     Points where every attempt fails are only printed, never written.
-    The return value is unchanged: (mu, P, Om, N_real, ok).
+    Returns an Isotherm (kind='N'): iso.N (N actually obtained),
+    iso.N_target, iso.mu, iso.P, iso.Omega, ..., arrays with len(N_values)
+    entries (NaN / False where not converged), and iso.last_good.
     """
     primary = dict(solver=solver, tol=tol, **solver_kw)
     if attempts is None:
@@ -295,11 +382,9 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
     _check_save_every(save_every)
 
     n = len(N_values)
-    mu = np.full(n, np.nan)
-    P = np.full(n, np.nan)
-    Om = np.full(n, np.nan)
-    N_real = np.full(n, np.nan)
-    ok = np.zeros(n, dtype=bool)
+    iso = Isotherm.empty('N', n)
+    iso.N_target = np.array([float(v) for v in N_values])
+    mu, P, Om, N_real, ok = iso.mu, iso.P, iso.Omega, iso.N, iso.ok
 
     if csv_path is not None and (overwrite or not os.path.exists(csv_path)):
         pd.DataFrame(columns=CSV_COLUMNS_N).to_csv(csv_path, index=False)
@@ -311,9 +396,13 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
     i_good = None
     n_conv = 0
 
+    t_sweep = time.perf_counter()
     for i, N in enumerate(N_values):
+        t0 = time.perf_counter()
         converged, err, k = solve_point(dft, guess, attempts, fmt=fmt,
                                         logoutput=logoutput, N_target=N)
+        iso.time[i] = time.perf_counter()-t0
+        iso.error[i] = err
         if not converged:
             print("  N=%.6f did not converge with any of the %d attempts "
                   "(last err=%.2e)" % (N, len(attempts), err))
@@ -324,6 +413,12 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
         N_real[i] = float(dft.total_molecules)
         rb = bulk_density_from_mu(dft.eos, mu[i], rb)
         P[i] = float(dft.eos.pressure(torch.tensor([rb])))
+        iso.rho_bulk[i] = rb
+        iso.fugacity[i] = fugacity_from_mu(dft.T, mu[i])
+        iso.F[i] = float(dft.F)
+        iso.F_intr[i] = float(dft.F_intr)
+        iso.F_ext[i] = float(dft.F_ext)
+        iso.iterations[i] = int(getattr(dft, 'it', -1))
         ok[i] = True
         guess = dft.rho.detach().clone()
         i_good = i
@@ -335,12 +430,13 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
         if csv_path is not None:
             row = {'N_target': float(N), 'N_real': N_real[i], 'mu': mu[i],
                    'rho_bulk': rb, 'P': P[i],
-                   'fugacity': fugacity_from_mu(dft.T, mu[i]),
+                   'fugacity': iso.fugacity[i],
                    'Omega': Om[i],
-                   'F_intr': float(dft.F_intr), 'F_ext': float(dft.F_ext),
-                   'F': float(dft.F), 'error': err,
-                   'iterations': int(getattr(dft, 'it', -1)),
-                   'attempt': k, 'solver': attempts[k]['solver']}
+                   'F_intr': iso.F_intr[i], 'F_ext': iso.F_ext[i],
+                   'F': iso.F[i], 'error': err,
+                   'iterations': int(iso.iterations[i]),
+                   'attempt': k, 'solver': attempts[k]['solver'],
+                   'time': iso.time[i]}
             # mode 'a' opens, writes and closes: the row is on disk on return
             pd.DataFrame([row], columns=CSV_COLUMNS_N).to_csv(
                 csv_path, mode='a', header=False, index=False,
@@ -358,7 +454,9 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
             print("incomplete sweep: profile of N = %.6f saved to %s"
                   % (float(N_values[i_good]), fname))
 
-    return mu, P, Om, N_real, ok
+    iso.last_good = guess
+    iso.total_time = time.perf_counter()-t_sweep
+    return iso
 
 
 def read_sweep(csv_path):

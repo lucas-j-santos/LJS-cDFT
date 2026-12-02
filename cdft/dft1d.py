@@ -3,9 +3,18 @@ import torch
 from scipy.special import spherical_jn, sici
 from .lj_eos import lj_eos
 from .solvers import *
+from .dft3d import fft_points as _fft_points_3d
 
 torch.set_default_dtype(torch.float64)
 pi = np.pi
+
+def fft_points(system_size, cell_size, max_prime=7):
+    """Number of points at least as fine as cell_size with only prime factors
+    up to max_prime, for which FFTs are fastest (see dft3d.fft_points).
+
+        points = fft_points(system_size, 0.05)
+    """
+    return int(_fft_points_3d([system_size], cell_size, max_prime)[0])
 
 def lancsoz(k, M):
     return np.sinc(k/M)
@@ -41,7 +50,12 @@ def lj_att_ft(k, sigma, epsilon):
 
 class dft_core():
 
-    def __init__(self, parameters, temperature, system_size, points, device):
+    def __init__(self, parameters, temperature, system_size, points, device,
+                 analytic_derivative=True):
+
+        # analytic_derivative=True : dF_ex/drho in closed form (default, fastest)
+        # analytic_derivative=False: dF_ex/drho by autograd over helmholtz_functional
+        self.analytic_derivative = analytic_derivative
 
         self.parameters = parameters
         self.sigma = self.parameters['sigma']
@@ -65,6 +79,8 @@ class dft_core():
         self.R_cu = self.R**3
         self.four_pi_R_sq = 4.0*pi*self.R_sq
         self.four_pi_R = 4.0*pi*self.R
+        self.n3_max = 1.0-1e-16
+        self.rhobar_max = 1.2/self.sigma**3
 
         self.cell_size = system_size/points
         self.z = torch.linspace(0.5*self.cell_size, system_size-0.5*self.cell_size,
@@ -100,8 +116,18 @@ class dft_core():
         self.ulj_hat = torch.tensor(ulj_hat, device=device)
         self.kvec = torch.tensor(kvec, device=device)
 
+        # (..., 1) views (no copy) used by the analytic derivative, which
+        # multiplies the real view of the spectra
+        self.w2_hat_r = self.w2_hat.unsqueeze(-1)
+        self.w3_hat_r = self.w3_hat.unsqueeze(-1)
+        self.watt_hat_r = self.watt_hat.unsqueeze(-1)
+        self.ulj_hat_T_r = (self.ulj_hat/self.T).unsqueeze(-1)
+        self.kvec_r = self.kvec.unsqueeze(-1)
+
         del kz,k,two_pi_R_K,four_pi_R_K,lanczos_term,kvec
         del w2_hat,w3_hat,watt_hat,ulj_hat
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def weighted_densities(self):
 
@@ -114,10 +140,10 @@ class dft_core():
 
         # n3 and n2vec share the same product rho_hat*w3_hat.
         rho_w3 = self.rho_hat*self.w3_hat
-        self.n3 = torch.fft.irfft(rho_w3, n=self.npoints).clamp(max=1.0-1e-16)
+        self.n3 = torch.fft.irfft(rho_w3, n=self.npoints).clamp(max=self.n3_max)
         self.n2vec = torch.fft.irfft(-1j*(self.kvec*rho_w3), n=self.npoints)
 
-        self.rhobar = torch.fft.irfft(self.rho_hat*self.watt_hat, n=self.npoints).clamp(max=1.2/self.sigma**3)
+        self.rhobar = torch.fft.irfft(self.rho_hat*self.watt_hat, n=self.npoints).clamp(max=self.rhobar_max)
         self.ulj = torch.fft.irfft(self.rho_hat*self.ulj_hat, n=self.npoints)
 
     def helmholtz_functional(self,fmt):
@@ -176,25 +202,157 @@ class dft_core():
 
     def helmholtz_functional_derivative(self, fmt):
 
+        if self.analytic_derivative:
+            self.analytic_functional_derivative(fmt)
+            return
+
         self.helmholtz_functional(fmt)
         self.dF_ex = torch.autograd.grad(self.F_ex, self.rho)[0]
         self.dF_ex = self.dF_ex.detach()/self.cell_size
 
         self.rho.requires_grad=False
 
+    @torch.no_grad()
+    def analytic_functional_derivative(self, fmt):
+        """dF_ex/drho in closed form: same result as autograd over
+        helmholtz_functional (clamps included), with fewer FFTs, fewer
+        elementwise operations and no graph in memory.
+
+        dF_ex/drho = sum_a (dPhi/dn_a) * w_a, summed in Fourier space and
+        brought back with a single inverse FFT. The mean-field term is added
+        there as rho_hat*ulj_hat/T, so it costs no FFT at all. The energies
+        (F_hs, F_mfa, F_corr) are not computed here; they are evaluated once,
+        at the end of equilibrium_density_profile.
+        """
+        n = self.npoints
+        fft, ifft = torch.fft.rfft, torch.fft.irfft
+        as_real, as_complex = torch.view_as_real, torch.view_as_complex
+
+        # Spectra are handled through their (..., 2) real views: a real
+        # weight times a complex tensor would first copy the weight to
+        # complex and then do a full complex product
+        rho_hat = fft(self.rho)
+        rho_hat_r = as_real(rho_hat)
+        rho_w3 = rho_hat_r*self.w3_hat_r
+        n2 = ifft(as_complex(rho_hat_r*self.w2_hat_r), n=n)
+        n3 = ifft(as_complex(rho_w3), n=n)
+        rhobar = ifft(as_complex(rho_hat_r*self.watt_hat_r), n=n)
+
+        # -i k (a+ib) = k b - i k a  (in 1D n2vec has only its z component)
+        vec = torch.empty_like(rho_w3)
+        torch.mul(self.kvec, rho_w3[..., 1], out=vec[..., 0])
+        torch.mul(self.kvec, rho_w3[..., 0], out=vec[..., 1])
+        vec[..., 1].neg_()
+        n2vec = ifft(as_complex(vec), n=n)
+        del vec, rho_w3
+
+        # ---- hard spheres: dPhi/dn3 (d3), dPhi/dn2 (d2), dPhi/dn2vec (dv).
+        # Buffers are reused in place (the name on the left says what the
+        # buffer holds from that line on)
+        c_R = 1.0/self.four_pi_R            # 1/(4 pi R)
+        c_R2 = 1.0/self.four_pi_R_sq        # 1/(4 pi R^2)
+        c36 = 1.0/(36.0*pi)
+
+        n3_over = n3 > self.n3_max
+        n3.clamp_(max=self.n3_max)
+        f2 = 1.0-n3
+        L = torch.log(f2)                   # ln(1-n3) = -f1
+        f2.reciprocal_()                    # 1/(1-n3)
+        f2_sq = f2*f2
+
+        # f4 and df4/dn3: closed form above 1e-4, series below. Without
+        # autograd the unused branch may be inf/nan, so no clamped copy of
+        # n3 is needed. Both are kept multiplied by 36 pi (df4 also by -1).
+        big = n3 > 1e-4
+        i3 = n3.reciprocal()
+        Li3 = L*i3
+        A = f2_sq+Li3
+        f4 = torch.where(big, A*i3, (n3*3.75).add_(8./3.).mul_(n3).add_(1.5))
+        A.add_(f2).add_(Li3).mul_(i3).addcmul_(f2, f2_sq, value=-2.0).mul_(i3)
+        df4 = torch.where(big, A, (n3*(-7.5)).sub_(8./3.))
+        del A, i3, Li3, big
+
+        n2_sq = n2*n2
+        nv_sq = n2vec*n2vec
+        nv_over = nv_sq > n2_sq             # where clamp(max=n2_sq) is active
+        torch.minimum(nv_sq, n2_sq, out=nv_sq)
+
+        f2n2 = f2*n2
+        d3 = f2_sq.mul_(n2_sq-nv_sq).mul_(c_R).add_(f2n2, alpha=c_R2)
+        d2 = L.mul_(-c_R2).add_(f2n2, alpha=2.0*c_R)
+        del f2_sq, L, f2n2
+
+        if fmt == 'WB':
+            d3.add_(df4.mul_(n2).mul_(torch.add(n2_sq, nv_sq, alpha=-3.0)), alpha=-c36)
+            d2.addcmul_(f4, n2_sq.sub_(nv_sq), value=3.0*c36)
+            ds = f4.mul_(n2).mul_(-3.0*c36).add_(f2, alpha=-c_R)
+
+        elif fmt == 'ASWB':
+            xi = nv_sq.div_(n2_sq).clamp_(max=1.0-1e-16)
+            om = 1.0-xi
+            g = f4.mul_(om).mul_(om)        # f4 (1-xi)^2
+            d3.add_(df4.mul_(n2_sq).mul_(n2).mul_(om).mul_(om).mul_(om), alpha=-c36)
+            d2.add_(n2_sq.mul_(g).mul_(xi.add_(1.0)), alpha=3.0*c36)
+            ds = g.mul_(n2).mul_(-3.0*c36).add_(f2, alpha=-c_R)
+            del xi, om, g
+
+        else:
+            raise ValueError("fmt must be 'WB' or 'ASWB'")
+
+        # ds = dPhi/d(n2vec^2). Where the clamp n2vec^2 <= n2^2 is active the
+        # dependence moves from n2vec to n2
+        ds.mul_(2.0)
+        d2.add_(n2.mul_(ds).mul_(nv_over))
+        dv = n2vec.mul_(ds.masked_fill_(nv_over, 0.0))
+        d3.masked_fill_(n3_over, 0.0)
+        del f2, f4, df4, n2, n3, n2_sq, nv_sq, nv_over, n3_over, ds, n2vec
+
+        # ---- correlation: d[rhobar*(f_eos-f_hs-f_mfa)]/drhobar
+        rb_over = rhobar > self.rhobar_max
+        rhobar.clamp_(max=self.rhobar_max)
+        if hasattr(self.eos, 'chemical_potential_analytic'):
+            dc = self.eos.chemical_potential_analytic(rhobar)
+        else:
+            # any EOS without the closed form: autograd on this term only
+            with torch.enable_grad():
+                x = rhobar.detach().requires_grad_()
+                dc = torch.autograd.grad((x*self.eos.helmholtz_energy(x)).sum(), x)[0]
+        dc.add_(rhobar, alpha=(32./9.)*pi*(self.epsilon/self.T)*self.sigma**3)
+        # Carnahan-Starling mu_ex = eta (8 - 9 eta + 3 eta^2)/(1-eta)^3
+        eta = rhobar.mul_(pi*self.d**3/6.0)
+        num = (eta*3.0).sub_(9.0).mul_(eta).add_(8.0).mul_(eta)
+        dc.addcdiv_(num, eta.neg_().add_(1.0).pow_(3), value=-1.0)
+        dc.masked_fill_(rb_over, 0.0)
+        del eta, num, rb_over, rhobar
+
+        # ---- back to rho: every weight in Fourier space, one inverse FFT.
+        # The adjoint of the odd kernel -i k w3 is +i k w3, and
+        # i (a+ib) = -b + i a
+        kd = self.kvec_r*as_real(fft(dv))
+        acc = as_real(fft(d3))
+        acc[..., 0] -= kd[..., 1]
+        acc[..., 1] += kd[..., 0]
+        acc *= self.w3_hat_r
+        acc.addcmul_(as_real(fft(d2)), self.w2_hat_r)
+        acc.addcmul_(as_real(fft(dc)), self.watt_hat_r)
+        acc.addcmul_(rho_hat_r, self.ulj_hat_T_r)
+        self.dF_ex = ifft(as_complex(acc), n=n)
+
     def euler_lagrange(self, lnrho, fmt='WB'):
 
         self.helmholtz_functional_derivative(fmt)
 
+        # one new tensor per call, everything else in place
         if self.N_target is None:
-            # grand canonical
-            self.res = (self.mu-lnrho-self.dF_ex-self.Vext)*self.valid
+            # grand canonical: (mu-lnrho-dF_ex-Vext)*valid
+            res = torch.add(self.dF_ex, self.Vext)
+            self.res = res.add_(lnrho).neg_().add_(self.mu).mul_(self.valid)
         else:
             # canonical
-            g = -(self.dF_ex+self.Vext)
+            g = torch.add(self.dF_ex, self.Vext).neg_()
             g_valid = torch.where(self.valid, g, self._neg_inf)
             self.mu = (np.log(self.N_target)-np.log(self.cell_size)-torch.logsumexp(g_valid, dim=0))
-            self.res = (self.mu+g-lnrho)*self.valid
+            self.res = g.add_(self.mu).sub_(lnrho).mul_(self.valid)
 
     def loss(self):
         return torch.linalg.vector_norm(self.res)/self.sqrt_npoints
@@ -254,6 +412,12 @@ class dft_core():
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         self.error = self.error.cpu()
+
+        if self.analytic_derivative:
+            # the analytic derivative does not build the energies: do it once
+            with torch.no_grad():
+                self.helmholtz_functional(fmt)
+            self.rho.requires_grad = False
 
         self.total_molecules = (self.rho*self.valid).sum().cpu()*self.cell_size
         Phi_id = self.rho*(torch.log(self.rho)-1.0)
