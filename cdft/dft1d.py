@@ -4,6 +4,7 @@ from scipy.special import spherical_jn, sici
 from .lj_eos import lj_eos
 from .solvers import *
 from .dft3d import fft_points as _fft_points_3d
+from .radial import radial_transform, radial_convolution
 
 torch.set_default_dtype(torch.float64)
 pi = np.pi
@@ -48,14 +49,55 @@ def lj_att_ft(k, sigma, epsilon):
 
     return out
 
+def weight_functions(k, R, sigma, epsilon, kcut):
+    """Fourier transforms (as functions of |k|) of the weights: FMT w2, w3,
+    the attractive weighted density (radius 2R) and the LJ attraction, times
+    the Lanczos factor."""
+    k = np.abs(k)
+    two_pi_R_K = 2.0*pi*R*k
+    four_pi_R_K = 2.0*two_pi_R_K
+    lanczos_term = lancsoz(k, kcut)
+
+    w2_hat = 4.0*pi*R**2*spherical_jn(0, two_pi_R_K)*lanczos_term
+    w3_hat = (4./3.)*pi*R**3*(spherical_jn(0, two_pi_R_K)+spherical_jn(2, two_pi_R_K)) \
+        *lanczos_term
+    watt_hat = (spherical_jn(0, four_pi_R_K)+spherical_jn(2, four_pi_R_K))*lanczos_term
+
+    l = np.array([2.544944560171334,15.464088962136243])
+    eps = 1.857708161877173*epsilon*np.array([1,-1])
+    ulj_hat = (yukawa_ft(k,sigma,eps[0],l[0])+yukawa_ft(k,sigma,eps[1],l[1]))*lanczos_term
+    # ulj_hat = lj_att_ft(k, sigma, epsilon)*lanczos_term
+
+    return w2_hat, w3_hat, watt_hat, ulj_hat
+
 class dft_core():
+    """One-dimensional cDFT of the LJ fluid (FMT + mean-field attraction +
+    weighted-density correlation).
+
+    geometry='planar'      : fields depend on z in [0, system_size), periodic
+                             (FFT). Extensive quantities are per unit area.
+    geometry='spherical'   : fields depend on r = |x| in [0, system_size].
+                             Extensive quantities are absolute.
+    geometry='cylindrical' : fields depend on the distance r to the z axis,
+                             in [0, system_size]. Extensive quantities are per
+                             unit length.
+
+    In the curved geometries the grid is r_j = (j+1/2) dr (self.r, also
+    self.z) and the fluid beyond system_size is taken as uniform, with the
+    density of the last grid point (see radial.py): the outer few sigma of
+    the grid should be bulk-like, e.g. a solute at the origin with
+    Vext -> 0 at large r. A closed cavity (Vext excluding the outer region)
+    is also fine. Cylindrical geometry uses dense N x N matrices
+    (radial.cylindrical_transform), so keep points to a few thousand.
+    """
 
     def __init__(self, parameters, temperature, system_size, points, device,
-                 analytic_derivative=True):
+                 analytic_derivative=True, geometry='planar'):
 
         # analytic_derivative=True : dF_ex/drho in closed form (default, fastest)
         # analytic_derivative=False: dF_ex/drho by autograd over helmholtz_functional
         self.analytic_derivative = analytic_derivative
+        self.geometry = geometry
 
         self.parameters = parameters
         self.sigma = self.parameters['sigma']
@@ -86,52 +128,65 @@ class dft_core():
         self.z = torch.linspace(0.5*self.cell_size, system_size-0.5*self.cell_size,
                                 self.npoints, device=device)
 
-        kz = np.fft.rfftfreq(self.npoints, d=self.cell_size)
-        kcut = (self.npoints//2+1)/self.system_size
-        k = np.abs(kz)
+        if geometry == 'planar':
+            self.radial = None
+            self.dV = self.cell_size
+            kz = np.fft.rfftfreq(self.npoints, d=self.cell_size)
+            kcut = (self.npoints//2+1)/self.system_size
+        else:
+            self.radial = radial_transform(geometry, self.npoints, system_size, device)
+            self.r = self.radial.r
+            self.z = self.r
+            self.dV = self.radial.dV
+            self.log_dV = torch.log(self.dV)
+            kz = self.radial.k
+            kcut = self.radial.kcut
 
-        # Precompute common terms
-        two_pi_R_K = 2.0*pi*self.R*k
-        four_pi_R_K = 2.0*two_pi_R_K
-        lanczos_term = lancsoz(kz, kcut)
-
-        w2_hat = self.four_pi_R_sq*spherical_jn(0, two_pi_R_K)*lanczos_term
-        w3_hat = (4./3.)*pi*self.R_cu*(spherical_jn(0, two_pi_R_K)+spherical_jn(2, two_pi_R_K)) \
-            *lanczos_term
-        watt_hat = (spherical_jn(0, four_pi_R_K)+spherical_jn(2, four_pi_R_K))*lanczos_term
-
-        l = np.array([2.544944560171334,15.464088962136243])
-        eps = 1.857708161877173*self.epsilon*np.array([1,-1])
-        ulj_hat = (yukawa_ft(k,self.sigma,eps[0],l[0])+yukawa_ft(k,self.sigma,eps[1],l[1]))*lanczos_term
-        # ulj_hat = lj_att_ft(k, self.sigma, self.epsilon)*lanczos_term
-
-        kvec = 2.0*pi*kz.copy()
-
-        if self.npoints % 2 == 0:
-            kvec[-1] = 0.0
-
+        w2_hat, w3_hat, watt_hat, ulj_hat = weight_functions(kz, self.R, self.sigma,
+                                                             self.epsilon, kcut)
         self.w2_hat = torch.tensor(w2_hat, device=device)
         self.w3_hat = torch.tensor(w3_hat, device=device)
         self.watt_hat = torch.tensor(watt_hat, device=device)
         self.ulj_hat = torch.tensor(ulj_hat, device=device)
-        self.kvec = torch.tensor(kvec, device=device)
 
-        # (..., 1) views (no copy) used by the analytic derivative, which
-        # multiplies the real view of the spectra
-        self.w2_hat_r = self.w2_hat.unsqueeze(-1)
-        self.w3_hat_r = self.w3_hat.unsqueeze(-1)
-        self.watt_hat_r = self.watt_hat.unsqueeze(-1)
-        self.ulj_hat_T_r = (self.ulj_hat/self.T).unsqueeze(-1)
-        self.kvec_r = self.kvec.unsqueeze(-1)
+        if geometry == 'planar':
+            kvec = 2.0*pi*kz.copy()
+            if self.npoints % 2 == 0:
+                kvec[-1] = 0.0
+            self.kvec = torch.tensor(kvec, device=device)
 
-        del kz,k,two_pi_R_K,four_pi_R_K,lanczos_term,kvec
-        del w2_hat,w3_hat,watt_hat,ulj_hat
+            # (..., 1) views (no copy) used by the analytic derivative, which
+            # multiplies the real view of the spectra
+            self.w2_hat_r = self.w2_hat.unsqueeze(-1)
+            self.w3_hat_r = self.w3_hat.unsqueeze(-1)
+            self.watt_hat_r = self.watt_hat.unsqueeze(-1)
+            self.ulj_hat_T_r = (self.ulj_hat/self.T).unsqueeze(-1)
+            self.kvec_r = self.kvec.unsqueeze(-1)
+            del kvec
+        else:
+            # weights stacked as [w2, w3, watt, ulj] (4, nk), and their k = 0
+            # values (4, 1), which convolve the boundary constants
+            self.W_hat = torch.stack([self.w2_hat, self.w3_hat, self.watt_hat, self.ulj_hat])
+            W0 = weight_functions(np.zeros(1), self.R, self.sigma, self.epsilon, kcut)
+            self.W0 = torch.tensor(np.concatenate(W0)[:, None], device=device)
+
+        del kz, w2_hat, w3_hat, watt_hat, ulj_hat
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    def _integrate(self, x):
+        """Integral of the field x over the system (sum_j x_j dV_j)."""
+        if self.radial is None:
+            return x.sum()*self.cell_size
+        return (x*self.dV).sum()
 
     def weighted_densities(self):
 
         self.rho.requires_grad = True
+
+        if self.radial is not None:
+            self._radial_weighted_densities()
+            return
 
         self.rho_hat = torch.fft.rfft(self.rho)
 
@@ -145,6 +200,18 @@ class dft_core():
 
         self.rhobar = torch.fft.irfft(self.rho_hat*self.watt_hat, n=self.npoints).clamp(max=self.rhobar_max)
         self.ulj = torch.fft.irfft(self.rho_hat*self.ulj_hat, n=self.npoints)
+
+    def _radial_weighted_densities(self):
+
+        # [w2, w3, watt, ulj] and -grad(rho (x) w3), with the continuum
+        # adjoint as backward (see radial.radial_convolution)
+        (n2, n3, rhobar, ulj), self.n2vec = radial_convolution.apply(
+            self.rho, self.radial, self.W_hat, self.W0, 1)
+        self.n2 = n2
+        self.n0 = n2/self.four_pi_R_sq
+        self.n3 = n3.clamp(max=self.n3_max)
+        self.rhobar = rhobar.clamp(max=self.rhobar_max)
+        self.ulj = ulj
 
     def helmholtz_functional(self,fmt):
 
@@ -172,19 +239,21 @@ class dft_core():
 
         elif fmt == 'ASWB':
 
-            xi = (n2vec_sq/n2_sq).clamp(max=1.0-1e-16)
+            # n2vec_sq <= n2_sq, so xi = 0 where n2 = 0 (excluded regions, where
+            # n2 can be exactly zero by round-off): avoid 0/0
+            xi = (n2vec_sq/n2_sq.masked_fill(n2_sq == 0.0, 1.0)).clamp(max=1.0-1e-16)
             Phi_hs = f1*self.n0+f2*vec_term+f4*(self.n2*n2_sq)*(1.0-xi)**3
 
         else:
             raise ValueError("fmt must be 'WB' or 'ASWB'")
 
-        self.F_hs = Phi_hs.sum()*self.cell_size
+        self.F_hs = self._integrate(Phi_hs)
 
         del Phi_hs
 
         # Attractive Contribution
         Phi_mfa = 0.5*self.rho*self.ulj/self.T
-        self.F_mfa = Phi_mfa.sum()*self.cell_size
+        self.F_mfa = self._integrate(Phi_mfa)
 
         eta = (self.rhobar*(pi*self.d**3/6.0))
         one_minus_eta = 1.0-eta
@@ -192,7 +261,7 @@ class dft_core():
         correction_term_hs = (4.0*eta-3.0*eta*eta)/(one_minus_eta*one_minus_eta)
         correction_term_mfa = -(16./9.)*pi*(self.epsilon/self.T)*self.sigma**3*self.rhobar
         Phi_corr = self.rhobar*(eos_term-correction_term_hs-correction_term_mfa)
-        self.F_corr = Phi_corr.sum()*self.cell_size 
+        self.F_corr = self._integrate(Phi_corr) 
 
         del Phi_mfa, Phi_corr
 
@@ -208,44 +277,14 @@ class dft_core():
 
         self.helmholtz_functional(fmt)
         self.dF_ex = torch.autograd.grad(self.F_ex, self.rho)[0]
-        self.dF_ex = self.dF_ex.detach()/self.cell_size
+        self.dF_ex = self.dF_ex.detach()/self.dV
 
         self.rho.requires_grad=False
 
-    @torch.no_grad()
-    def analytic_functional_derivative(self, fmt):
-        """dF_ex/drho in closed form: same result as autograd over
-        helmholtz_functional (clamps included), with fewer FFTs, fewer
-        elementwise operations and no graph in memory.
-
-        dF_ex/drho = sum_a (dPhi/dn_a) * w_a, summed in Fourier space and
-        brought back with a single inverse FFT. The mean-field term is added
-        there as rho_hat*ulj_hat/T, so it costs no FFT at all. The energies
-        (F_hs, F_mfa, F_corr) are not computed here; they are evaluated once,
-        at the end of equilibrium_density_profile.
-        """
-        n = self.npoints
-        fft, ifft = torch.fft.rfft, torch.fft.irfft
-        as_real, as_complex = torch.view_as_real, torch.view_as_complex
-
-        # Spectra are handled through their (..., 2) real views: a real
-        # weight times a complex tensor would first copy the weight to
-        # complex and then do a full complex product
-        rho_hat = fft(self.rho)
-        rho_hat_r = as_real(rho_hat)
-        rho_w3 = rho_hat_r*self.w3_hat_r
-        n2 = ifft(as_complex(rho_hat_r*self.w2_hat_r), n=n)
-        n3 = ifft(as_complex(rho_w3), n=n)
-        rhobar = ifft(as_complex(rho_hat_r*self.watt_hat_r), n=n)
-
-        # -i k (a+ib) = k b - i k a  (in 1D n2vec has only its z component)
-        vec = torch.empty_like(rho_w3)
-        torch.mul(self.kvec, rho_w3[..., 1], out=vec[..., 0])
-        torch.mul(self.kvec, rho_w3[..., 0], out=vec[..., 1])
-        vec[..., 1].neg_()
-        n2vec = ifft(as_complex(vec), n=n)
-        del vec, rho_w3
-
+    def _local_derivatives(self, n2, n3, n2vec, rhobar, fmt):
+        """dPhi/dn3, dPhi/dn2, dPhi/dn2vec (hard spheres, n0 and n1 folded
+        into n2) and d[rhobar*(f_eos-f_hs-f_mfa)]/drhobar (correlation) at
+        each point. Works in place on its arguments (they are consumed)."""
         # ---- hard spheres: dPhi/dn3 (d3), dPhi/dn2 (d2), dPhi/dn2vec (dv).
         # Buffers are reused in place (the name on the left says what the
         # buffer holds from that line on)
@@ -288,7 +327,7 @@ class dft_core():
             ds = f4.mul_(n2).mul_(-3.0*c36).add_(f2, alpha=-c_R)
 
         elif fmt == 'ASWB':
-            xi = nv_sq.div_(n2_sq).clamp_(max=1.0-1e-16)
+            xi = nv_sq.div_(n2_sq.masked_fill(n2_sq == 0.0, 1.0)).clamp_(max=1.0-1e-16)
             om = 1.0-xi
             g = f4.mul_(om).mul_(om)        # f4 (1-xi)^2
             d3.add_(df4.mul_(n2_sq).mul_(n2).mul_(om).mul_(om).mul_(om), alpha=-c36)
@@ -325,6 +364,70 @@ class dft_core():
         dc.masked_fill_(rb_over, 0.0)
         del eta, num, rb_over, rhobar
 
+        return d3, d2, dv, dc
+
+    @torch.no_grad()
+    def _radial_functional_derivative(self, fmt):
+        """Analytic dF_ex/drho in spherical/cylindrical geometry (see
+        radial.py): every field is split into its boundary value, convolved
+        with w_hat(0), plus the rest, transformed; the vector term enters as
+        div(dPhi/dn2vec) (x) w3."""
+        tr = self.radial
+        W, W0 = self.W_hat, self.W0
+
+        spec, c = tr.forward(self.rho)
+        n2, n3, rhobar = tr.inverse(spec*W[:3], c*W0[:3])
+        n2vec = tr.grad(spec*W[1])
+
+        d3, d2, dv, dc = self._local_derivatives(n2, n3, n2vec, rhobar, fmt)
+
+        Dspec, Dc = tr.forward(torch.stack([d2, d3, dc]))
+        acc = (Dspec*W[:3]).sum(dim=0)
+        acc += tr.div(dv)*W[1]
+        acc += spec*(W[3]/self.T)
+        c_tot = (Dc*W0[:3]).sum(dim=0)+c*(W0[3]/self.T)
+        self.dF_ex = tr.inverse(acc, c_tot)
+
+    @torch.no_grad()
+    def analytic_functional_derivative(self, fmt):
+        """dF_ex/drho in closed form: same result as autograd over
+        helmholtz_functional (clamps included), with fewer FFTs, fewer
+        elementwise operations and no graph in memory.
+
+        dF_ex/drho = sum_a (dPhi/dn_a) * w_a, summed in Fourier space and
+        brought back with a single inverse FFT. The mean-field term is added
+        there as rho_hat*ulj_hat/T, so it costs no FFT at all. The energies
+        (F_hs, F_mfa, F_corr) are not computed here; they are evaluated once,
+        at the end of equilibrium_density_profile.
+        """
+        if self.radial is not None:
+            self._radial_functional_derivative(fmt)
+            return
+
+        n = self.npoints
+        fft, ifft = torch.fft.rfft, torch.fft.irfft
+        as_real, as_complex = torch.view_as_real, torch.view_as_complex
+
+        # Spectra are handled through their (..., 2) real views: a real
+        # weight times a complex tensor would first copy the weight to
+        # complex and then do a full complex product
+        rho_hat = fft(self.rho)
+        rho_hat_r = as_real(rho_hat)
+        rho_w3 = rho_hat_r*self.w3_hat_r
+        n2 = ifft(as_complex(rho_hat_r*self.w2_hat_r), n=n)
+        n3 = ifft(as_complex(rho_w3), n=n)
+        rhobar = ifft(as_complex(rho_hat_r*self.watt_hat_r), n=n)
+
+        # -i k (a+ib) = k b - i k a  (in 1D n2vec has only its z component)
+        vec = torch.empty_like(rho_w3)
+        torch.mul(self.kvec, rho_w3[..., 1], out=vec[..., 0])
+        torch.mul(self.kvec, rho_w3[..., 0], out=vec[..., 1])
+        vec[..., 1].neg_()
+        n2vec = ifft(as_complex(vec), n=n)
+        del vec, rho_w3
+
+        d3, d2, dv, dc = self._local_derivatives(n2, n3, n2vec, rhobar, fmt)
+
         # ---- back to rho: every weight in Fourier space, one inverse FFT.
         # The adjoint of the odd kernel -i k w3 is +i k w3, and
         # i (a+ib) = -b + i a
@@ -351,7 +454,10 @@ class dft_core():
             # canonical
             g = torch.add(self.dF_ex, self.Vext).neg_()
             g_valid = torch.where(self.valid, g, self._neg_inf)
-            self.mu = (np.log(self.N_target)-np.log(self.cell_size)-torch.logsumexp(g_valid, dim=0))
+            if self.radial is None:
+                self.mu = (np.log(self.N_target)-np.log(self.cell_size)-torch.logsumexp(g_valid, dim=0))
+            else:
+                self.mu = np.log(self.N_target)-torch.logsumexp(g_valid+self.log_dV, dim=0)
             self.res = g.add_(self.mu).sub_(lnrho).mul_(self.valid)
 
     def loss(self):
@@ -419,10 +525,10 @@ class dft_core():
                 self.helmholtz_functional(fmt)
             self.rho.requires_grad = False
 
-        self.total_molecules = (self.rho*self.valid).sum().cpu()*self.cell_size
+        self.total_molecules = self._integrate(self.rho*self.valid).cpu()
         Phi_id = self.rho*(torch.log(self.rho)-1.0)
-        self.F_id = Phi_id.sum()*self.cell_size
-        self.F_ext = (self.rho*self.Vext).sum()*self.cell_size
+        self.F_id = self._integrate(Phi_id)
+        self.F_ext = self._integrate(self.rho*self.Vext)
  
         self.F_intr = self.F_id+self.F_ex.detach()
         self.F = self.F_intr+self.F_ext
