@@ -1,0 +1,66 @@
+# Methane + n-butane vapor-liquid equilibrium, Sage, Hicks & Lacey, Ind. Eng. Chem. 32, 1085 (1940),
+# DIGITIZED from Figure 7 of Gross & Sadowski, Ind. Eng. Chem. Res. 40, 1244 (2001) (scanned PDF, 600 dpi),
+# by template matching of the markers; not the original tables. Estimated uncertainty: ~0.005 in x and
+# ~0.5 bar in P (the liquid/vapor pairs, measured at the same pressure, agree within 0.7 bar).
+# The figure labels the isotherms 21 and 121 C; Sage et al. measured at 70 and 250 F (294.26 and 394.26 K).
+# phase: liquid (bubble point), vapor (dew point), critical (single point near the top of the loop)
+# flag: 1 = isolated marker; 0 = overlapping markers or lines, position less certain
+# T [C]  phase  x_methane  P [bar]  flag
+21  liquid    0.0229   7.02  1
+21  liquid    0.0412  10.51  1
+21  liquid    0.0595  13.99  1
+21  liquid    0.0960  20.96  1
+21  liquid    0.1345  27.92  0
+21  liquid    0.1680  34.66  1
+21  liquid    0.2046  41.62  1
+21  liquid    0.2741  55.32  1
+21  liquid    0.3412  69.02  1
+21  liquid    0.4082  82.72  0
+21  liquid    0.4229  86.20  1
+21  liquid    0.4704  96.19  1
+21  liquid    0.5034 103.15  1
+21  liquid    0.5375 109.89  1
+21  liquid    0.5790 116.85  1
+21  liquid    0.6034 120.34  1
+21  liquid    0.6314 123.59  1
+21  liquid    0.6631 127.07  1
+21  liquid    0.7095 130.55  1
+21  critical  0.7655 132.18  1
+21  vapor     0.2034   2.84  1
+21  vapor     0.4497   4.01  1
+21  vapor     0.5741   5.17  1
+21  vapor     0.6509   6.56  1
+21  vapor     0.7509  10.04  1
+21  vapor     0.8021  13.29  1
+21  vapor     0.8534  20.26  1
+21  vapor     0.8777  27.23  1
+21  vapor     0.8936  33.96  1
+21  vapor     0.9034  40.92  1
+21  vapor     0.9137  54.62  1
+21  vapor     0.9168  68.56  1
+21  vapor     0.9143  82.26  1
+21  vapor     0.9131  85.74  1
+21  vapor     0.9058  95.96  1
+21  vapor     0.8997 102.69  1
+21  vapor     0.8912 109.66  1
+21  vapor     0.8802 116.51  1
+21  vapor     0.8716 120.10  1
+21  vapor     0.8619 123.59  1
+21  vapor     0.8473 126.84  1
+21  vapor     0.8216 130.32  1
+121 liquid    0.0198  28.27  1
+121 liquid    0.0510  35.10  1
+121 liquid    0.0830  42.00  1
+121 liquid    0.1500  55.70  1
+121 liquid    0.2180  69.50  1
+121 liquid    0.2630  76.20  1
+121 liquid    0.3010  83.10  1
+121 liquid    0.3380  86.40  1
+121 vapor     0.1509  29.08  0
+121 vapor     0.2625  34.89  1
+121 vapor     0.3387  41.74  1
+121 vapor     0.4120  55.40  1
+121 vapor     0.4310  69.30  1
+121 vapor     0.4280  76.10  1
+121 vapor     0.4082  82.84  0
+121 vapor     0.3840  86.40  1
