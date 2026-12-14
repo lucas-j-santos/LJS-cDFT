@@ -211,6 +211,11 @@ class dft_core():
         self.kvec = torch.tensor(kvec, device=device)
         self.kvec_r = self.kvec.unsqueeze(-1)
 
+        # |k| (cycles/length) and Lanczos factor on the rfft grid, kept so that
+        # extra weight functions (e.g. cdft.neural) can be built after construction.
+        self.kmag = torch.tensor(K, device=device)
+        self.lanczos = torch.tensor(lanczos_term, device=device)
+
         del u,v,w,s,r,ku,kv,kw,Ku,Kv,Kw,Kx,Ky,Kz,K,two_pi_R_K,four_pi_R_K,lanczos_term
         del w2_hat,w3_hat,watt_hat,ulj_hat
         if torch.cuda.is_available():
@@ -218,7 +223,10 @@ class dft_core():
 
     def weighted_densities(self):
 
-        self.rho.requires_grad = True
+        # Only leaf tensors can be flagged; a non-leaf rho (e.g. rho_b + eps*cos(kz)
+        # used for bulk direct correlations) already carries its own graph.
+        if self.rho.is_leaf:
+            self.rho.requires_grad = True
 
         self.rho_hat = torch.fft.rfftn(self.rho)
 

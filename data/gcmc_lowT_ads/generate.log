@@ -1,0 +1,5 @@
+T = 103.6 K (T* = 0.700): beta*mu_coex = -10.1974, rho* v/l = 0.00201/0.8432, freezing rho* = 0.8539 at d_f = 0.290
+  100 samples, 0 potentials redrawn (no room below freezing)
+100 runs prepared in ../../data/gcmc_lowT_ads (Lz = 74.6 A, nz = 400, dz = 0.1865 A)
+100/100 runs finished
+91 profiles written to ../../data/gcmc_lowT_ads/*.npz, 9 rejected to ../../data/gcmc_lowT_ads/rejected/ (see reasons.json)
