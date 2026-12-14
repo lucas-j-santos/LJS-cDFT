@@ -2,3 +2,5 @@
 build
 cdft.egg-info
 cdft/__pycache__
+tools/gcmc_planar/gcmc_planar
+__pycache__/

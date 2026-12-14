@@ -182,7 +182,10 @@ class dft_core():
 
     def weighted_densities(self):
 
-        self.rho.requires_grad = True
+        # Only leaf tensors can be flagged; a non-leaf rho (e.g. rho_b + eps*cos(kz)
+        # used for bulk direct correlations) already carries its own graph.
+        if self.rho.is_leaf:
+            self.rho.requires_grad = True
 
         if self.radial is not None:
             self._radial_weighted_densities()

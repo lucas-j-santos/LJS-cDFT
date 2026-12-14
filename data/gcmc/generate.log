@@ -1,0 +1,5 @@
+T = 150 K (T* = 1.014 < Tc* = 1.313): MBWR binodal rho* = 0.0325 / 0.6939; rho* drawn from [0.0200, 0.0225] U [0.7039, 0.8000]
+T = 180 K (T* = 1.216 < Tc* = 1.313): MBWR binodal rho* = 0.1112 / 0.5511; rho* drawn from [0.0200, 0.1012] U [0.5611, 0.8000]
+400 runs prepared in ../../data/gcmc (Lz = 74.6 A, nz = 400, dz = 0.1865 A)
+400/400 runs finished
+400 profiles written to ../../data/gcmc/*.npz
