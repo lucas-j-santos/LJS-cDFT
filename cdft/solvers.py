@@ -2,6 +2,8 @@ import numpy as np
 import torch
 import time
 
+# dft.process_time is the wall time (s) of the solver loop
+
 
 class picard():
 
@@ -10,7 +12,7 @@ class picard():
         lnrho = torch.log(dft.rho)
         dft.it = 0
         stopped = False
-        tic = time.process_time()
+        tic = time.perf_counter()
         for i in range(max_it):
             # Calculate residual
             dft.euler_lagrange(lnrho, dft.fmt)
@@ -25,7 +27,7 @@ class picard():
         if not stopped:
             dft.euler_lagrange(lnrho, dft.fmt)
             dft.error = dft.loss()
-        toc = time.process_time()
+        toc = time.perf_counter()
         dft.process_time = toc-tic
 
 
@@ -36,7 +38,7 @@ class picard_line_search():
         lnrho = torch.log(dft.rho)
         dft.it = 0
         stopped = False
-        tic = time.process_time()
+        tic = time.perf_counter()
         for i in range(max_it):
             # Calculate residual
             dft.euler_lagrange(lnrho, dft.fmt)
@@ -55,7 +57,7 @@ class picard_line_search():
         if not stopped:
             dft.euler_lagrange(lnrho, dft.fmt)
             dft.error = dft.loss()
-        toc = time.process_time()
+        toc = time.perf_counter()
         dft.process_time = toc-tic
 
     def line_search(self, dft, lnrho, direction, alpha0, res0):
@@ -120,7 +122,7 @@ class anderson():
         lnrho = torch.log(dft.rho)
         dft.it = 0
         stopped = False
-        tic = time.process_time()
+        tic = time.perf_counter()
         for i in range(max_it):
             # Calculate residual
             dft.euler_lagrange(lnrho, dft.fmt)
@@ -161,7 +163,7 @@ class anderson():
         if not stopped:
             dft.euler_lagrange(lnrho, dft.fmt)
             dft.error = dft.loss()
-        toc = time.process_time()
+        toc = time.perf_counter()
         dft.process_time = toc-tic
 
 
@@ -188,7 +190,7 @@ class fire():
         dft.error = dft.loss()
 
         dft.it = 0
-        tic = time.process_time()
+        tic = time.perf_counter()
 
         for i in range(max_it):
 
@@ -225,5 +227,5 @@ class fire():
             if dft.error < tol or not torch.isfinite(dft.error): break
             if logoutput: print(dft.it, dft.error.item())
 
-        toc = time.process_time()
+        toc = time.perf_counter()
         dft.process_time = toc-tic

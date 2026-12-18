@@ -166,13 +166,60 @@ def _prepare_attempts(attempts, tol):
     return attempts
 
 
+def _extrapolate(history, x):
+    """Profile at x, from the last two converged ones: ln(rho) is linear in x
+    (ln(rho_bulk) or ln(N)). history holds up to two (x, rho) pairs.
+
+    Returns None when there is nothing to extrapolate. The local change of
+    ln(rho) is limited to twice the change of x (in the Henry regime the two
+    are equal), so that two points on different branches (capillary
+    condensation in between) do not give an absurd profile.
+    """
+    if len(history) < 2:
+        return None
+    (x0, rho0), (x1, rho1) = history
+    dx = x-x1
+    if x1 == x0 or dx == 0.0 or not np.isfinite([x0, x1, x]).all():
+        return None
+    step = torch.log(rho1/rho0).mul_(dx/(x1-x0)).clamp_(-2.0*abs(dx), 2.0*abs(dx))
+    rho = step.exp_().mul_(rho1)
+    return rho if bool(torch.isfinite(rho).all()) else None
+
+
+class _FirstAttempt():
+    """Index (k) of the entry of `attempts` to try first at the next point:
+    the one that converged last. Fallbacks are usually slower, so entry 0 is
+    tried again after 1 point; each time it fails again the wait doubles
+    (2, 4, 8, ... points), and it goes back to 1 once entry 0 converges."""
+
+    def __init__(self):
+        self.k = 0
+        self.wait = 1
+        self.left = 0
+
+    def converged(self, k):
+        if k == 0:
+            self.k, self.wait = 0, 1
+        elif self.k == 0:           # entry 0 was tried and failed
+            self.k, self.left = k, self.wait
+            self.wait *= 2
+        else:
+            self.left -= 1
+            self.k = k if self.left > 0 else 0
+
+
 def solve_point(dft, guess, attempts, fmt='ASWB', logoutput=False,
-                bulk_density=None, N_target=None):
+                bulk_density=None, N_target=None, first=0, extrapolated=None):
     """Solve one point, trying each entry of `attempts` in order.
 
+    The order starts at index `first` and wraps around. If `extrapolated` (a
+    profile) is given, entry `first` starts from it; if that fails, the other
+    entries follow from `guess`, and `first` from `guess` comes last (a point
+    where the extrapolation fails is usually hard for `first` anyway).
+
     Grand canonical if `bulk_density` is given, canonical if `N_target` is.
-    Every attempt starts from a copy of `guess` (None: from whatever is in
-    dft.rho). Returns (ok, err, k) where k is the index of the attempt that
+    Every other attempt starts from a copy of `guess` (None: from whatever is
+    in dft.rho). Returns (ok, err, k) where k is the index of the attempt that
     converged (or of the last one tried). An attempt counts as converged only
     if its final error is finite and <= its own tol.
     """
@@ -181,9 +228,14 @@ def solve_point(dft, guess, attempts, fmt='ASWB', logoutput=False,
     else:
         label = "rho_b=%.6e" % float(bulk_density)
     err = float('nan')
-    for k, kw in enumerate(attempts):
-        if guess is not None:
-            dft.rho = guess.clone()
+    n = len(attempts)
+    trials = [((first+j) % n, guess) for j in range(n)]
+    if extrapolated is not None:
+        trials = [(first, extrapolated)]+trials[1:]+[(first, guess)]
+    for j, (k, start) in enumerate(trials):
+        kw = attempts[k]
+        if start is not None:
+            dft.rho = start.clone()
         try:
             dft.equilibrium_density_profile(bulk_density, fmt=fmt,
                                             logoutput=logoutput,
@@ -195,11 +247,13 @@ def solve_point(dft, guess, attempts, fmt='ASWB', logoutput=False,
         err = float(dft.error)
         if np.isfinite(err) and err <= kw['tol']:
             return True, err, k
-        if k+1 < len(attempts):
-            print("  %s attempt %d (%s) did not converge (err=%.2e), "
-                  "trying %s" % (label, k, kw.get('solver'), err,
-                                 attempts[k+1].get('solver')))
-    return False, err, len(attempts)-1
+        if j+1 < len(trials):
+            print("  %s attempt %d (%s%s) did not converge (err=%.2e), "
+                  "trying %s" % (label, k, kw.get('solver'),
+                                 ', extrapolated guess' if len(trials) > n
+                                 and j == 0 else '', err,
+                                 attempts[trials[j+1][0]].get('solver')))
+    return False, err, trials[-1][0]
 
 
 def save_rho(rho, value, rho_prefix):
@@ -224,7 +278,7 @@ def _check_save_every(save_every):
 def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
             tol=1e-8, attempts=None, save_csv=False, csv_path='isotherm.csv',
             overwrite=True, stop_on_fail=True, save_every=None, save_on_fail=True,
-            rho_prefix='rho_pressure=', logoutput=False):
+            rho_prefix='rho_pressure=', logoutput=False, extrapolate=True):
     """Grand canonical sweep over pressures, in the order given by `order`.
 
     P, bulk_density : arrays of the same length; point i is solved at
@@ -234,7 +288,13 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
                    desorption). None means range(len(P)).
     rho_start    : initial profile; None starts from the current dft.rho.
     attempts     : solver settings tried in order at each point. None means
-                   DEFAULT_ATTEMPTS; an entry without 'tol' gets `tol`.
+                   DEFAULT_ATTEMPTS; an entry without 'tol' gets `tol`. Each
+                   point starts from the entry that converged last (see
+                   _FirstAttempt).
+    extrapolate  : True (default) starts each point from ln(rho) extrapolated
+                   linearly in ln(bulk_density) from the last two converged
+                   points, falling back to the last one if it fails. False
+                   always starts from the last converged profile.
     save_csv     : False (default) writes no CSV; True writes csv_path.
     csv_path     : CSV with one row per CONVERGED point, written as soon as
                    the point converges (used only if save_csv=True).
@@ -278,14 +338,19 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
         dft.rho = rho_start.clone()
     guess = dft.rho.detach().clone()
     last_good = guess
+    history = []
+    first = _FirstAttempt()
     i_good = None
     n_conv = 0
     t_sweep = time.perf_counter()
     for i in order:
         t0 = time.perf_counter()
+        x = np.log(iso.rho_bulk[i])
         good, err, k = solve_point(dft, guess, attempts, fmt=fmt,
                                    logoutput=logoutput,
-                                   bulk_density=bulk_density[i])
+                                   bulk_density=bulk_density[i], first=first.k,
+                                   extrapolated=_extrapolate(history, x)
+                                   if extrapolate else None)
         iso.time[i] = time.perf_counter()-t0
         iso.error[i] = err
         ok[i] = good
@@ -307,6 +372,9 @@ def sweep_P(dft, P, bulk_density, order=None, rho_start=None, fmt='ASWB',
         iso.iterations[i] = int(getattr(dft, 'it', -1))
         guess = dft.rho.detach().clone()
         last_good = guess
+        if extrapolate:
+            history = history[-1:]+[(x, guess)]
+        first.converged(k)
         i_good = i
         n_conv += 1
 
@@ -345,7 +413,7 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
             save_csv=False, csv_path='sweep_N.csv', overwrite=True,
             attempts=None,
             save_every=None, save_on_fail=True, rho_prefix='rho_N=',
-            **solver_kw):
+            extrapolate=True, **solver_kw):
     """Canonical sweep over N.
 
     With save_csv=True, each converged point is written to csv_path as soon
@@ -364,6 +432,13 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
                gets `tol`. To disable fallbacks: attempts=[dict(
                solver='anderson', tol=1e-8)].
                The CSV records which attempt converged ('attempt', 'solver').
+               Each point starts from the entry that converged last (see
+               _FirstAttempt).
+
+    extrapolate: True (default) starts each point from ln(rho) extrapolated
+               linearly in ln(N) from the last two converged points, falling
+               back to the last one if it fails. False always starts from the
+               last converged profile.
 
     save_every  : save dft.rho every 'save_every' CONVERGED points
                   (1 = all, 5 = the 5th, the 10th, ...). None (default)
@@ -400,14 +475,20 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
         dft.rho = rho_start.clone()
     guess = dft.rho.detach().clone()
     rb = rho_bulk_guess
+    history = []
+    first = _FirstAttempt()
     i_good = None
     n_conv = 0
 
     t_sweep = time.perf_counter()
     for i, N in enumerate(N_values):
         t0 = time.perf_counter()
+        x = np.log(float(N))
         converged, err, k = solve_point(dft, guess, attempts, fmt=fmt,
-                                        logoutput=logoutput, N_target=N)
+                                        logoutput=logoutput, N_target=N,
+                                        first=first.k,
+                                        extrapolated=_extrapolate(history, x)
+                                        if extrapolate else None)
         iso.time[i] = time.perf_counter()-t0
         iso.error[i] = err
         if not converged:
@@ -428,6 +509,9 @@ def sweep_N(dft, N_values, rho_start=None, fmt='ASWB', solver='anderson',
         iso.iterations[i] = int(getattr(dft, 'it', -1))
         ok[i] = True
         guess = dft.rho.detach().clone()
+        if extrapolate:
+            history = history[-1:]+[(x, guess)]
+        first.converged(k)
         i_good = i
         n_conv += 1
 
